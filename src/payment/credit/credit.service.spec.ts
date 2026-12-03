@@ -10,6 +10,7 @@ jest.mock("../order/order.service")
 jest.mock("../../notification/notification.service")
 jest.mock("../settle/settle.service")
 jest.mock("../../notification/payment-notify.service")
+jest.mock("../../casl/casl-ability.factory/widget-casl-ability.factory")
 
 import { CreditService } from "./credit.service"
 import { PrismaService } from "../../common/prisma.service"
@@ -18,10 +19,12 @@ import { OrderService } from "../order/order.service"
 import { NotificationService } from "../../notification/notification.service"
 import { SettleService } from "../settle/settle.service"
 import { PaymentNotifyService } from "../../notification/payment-notify.service"
+import { WidgetCaslAbilityFactory } from "../../casl/casl-ability.factory/widget-casl-ability.factory"
 
 describe("CreditService - Subscription Credit", () => {
     let service: CreditService
     let prisma: jest.Mocked<PrismaService>
+    let widgetAbilities: any
 
     /**
      * Every money column has an integer and a precise twin, and production keeps
@@ -155,6 +158,11 @@ describe("CreditService - Subscription Credit", () => {
                 findUnique: jest.fn(),
             },
             $transaction: jest.fn((callback) => callback(mockTx)),
+            $queryRaw: jest.fn(),
+        }
+
+        const mockWidgetAbilities = {
+            createForWidget: jest.fn().mockResolvedValue({ can: () => true }),
         }
 
         const mockUserService = {
@@ -191,11 +199,13 @@ describe("CreditService - Subscription Credit", () => {
                 { provide: NotificationService, useValue: mockNotificationService },
                 { provide: SettleService, useValue: mockSettleService },
                 { provide: PaymentNotifyService, useValue: mockPaymentNotify },
+                { provide: WidgetCaslAbilityFactory, useValue: mockWidgetAbilities },
             ],
         }).compile()
 
         service = module.get<CreditService>(CreditService)
         prisma = module.get(PrismaService)
+        widgetAbilities = mockWidgetAbilities
     })
 
     afterEach(() => {
@@ -1800,6 +1810,163 @@ describe("CreditService - Subscription Credit", () => {
                 where: { id: 9 },
                 data: { balance: 0, balance_precise: 0 },
             })
+        })
+    })
+
+    describe("statement reads for settlement", () => {
+        const asUser = { usernameShorted: "test_user_123" } as any
+        const asWidget = { usernameShorted: "dev_123", developer_info: { tag: "test_widget" } } as any
+
+        beforeEach(() => {
+            // Built here rather than reusing the shared fixture: these reads touch
+            // only a handful of delegates, and a local object keeps the assertions
+            // on call shape from depending on how another test last left them.
+            ;(prisma as any).credit_statements = {
+                findMany: jest.fn().mockResolvedValue([]),
+                count: jest.fn().mockResolvedValue(0),
+                findFirst: jest.fn(),
+            }
+            ;(prisma as any).users = { findUnique: jest.fn() }
+        })
+
+        it("reads the caller's own ledger for a user token, ignoring email", async () => {
+            await service.getStatements(
+                { page: "1", page_size: "10", email: "someone@example.com" } as any,
+                asUser,
+            )
+
+            const where = (prisma as any).credit_statements.findMany.mock.calls[0][0].where
+            expect(where.user).toBe("test_user_123")
+        })
+
+        it("lets a widget holding can_grant_credit_line read another user by email", async () => {
+            (prisma as any).users.findUnique.mockResolvedValue({ username_in_be: "target_user" })
+
+            await service.getStatements({ page: "1", page_size: "10", email: "target@example.com" } as any, asWidget)
+
+            expect((prisma as any).credit_statements.findMany.mock.calls[0][0].where.user).toBe("target_user")
+        })
+
+        it("refuses a widget without the lending permission", async () => {
+            widgetAbilities.createForWidget.mockResolvedValueOnce({ can: () => false })
+
+            await expect(
+                service.getStatements({ page: "1", page_size: "10", email: "target@example.com" } as any, asWidget),
+            ).rejects.toThrow(ForbiddenException)
+        })
+
+        it("requires email when a widget asks for a statement", async () => {
+            await expect(service.getStatements({ page: "1", page_size: "10" } as any, asWidget)).rejects.toThrow(
+                BadRequestException,
+            )
+        })
+
+        it("turns an RFC3339 window into a half-open filter", async () => {
+            await service.getStatements(
+                { page: "1", page_size: "10", start_time: "2026-09-30T16:00:00Z", end_time: "2026-10-31T16:00:00Z" } as any,
+                asUser,
+            )
+
+            const where = (prisma as any).credit_statements.findMany.mock.calls[0][0].where
+            expect(where.created_at.gte.toISOString()).toBe("2026-09-30T16:00:00.000Z")
+            expect(where.created_at.lt.toISOString()).toBe("2026-10-31T16:00:00.000Z")
+        })
+
+        it("keeps YYYY-MM-DD meaning the whole day, as the old inclusive filter did", async () => {
+            await service.getStatements({ page: "1", page_size: "10", start_time: "2026-03-01", end_time: "2026-03-31" } as any, asUser)
+
+            const where = (prisma as any).credit_statements.findMany.mock.calls[0][0].where
+            expect(where.created_at.gte.toISOString()).toBe("2026-03-01T00:00:00.000Z")
+            expect(where.created_at.lt.toISOString()).toBe("2026-04-01T00:00:00.000Z")
+        })
+    })
+
+    describe("getDailyStatements", () => {
+        const asUser = { usernameShorted: "test_user_123" } as any
+
+        /** A prisma stub with only what a daily read touches. */
+        const givenDailyReads = (options: {
+            totals: unknown[]
+            endOfDay: unknown[]
+            opening?: unknown
+            closing?: unknown
+        }) => {
+            const findFirst = jest.fn()
+            findFirst.mockResolvedValueOnce(options.opening ?? null)
+            findFirst.mockResolvedValueOnce(options.closing ?? null)
+            ;(service as any).prisma = {
+                credit_statements: { findFirst },
+                $queryRaw: jest.fn().mockResolvedValueOnce(options.totals).mockResolvedValueOnce(options.endOfDay),
+            }
+        }
+
+        it("returns a row per day with that day's closing balance, and the window's opening and closing", async () => {
+            givenDailyReads({
+                totals: [
+                    { day: "2026-10-01", cnt: 3, top_up: "0", consume: "-1339.855000", refund: "0" },
+                    { day: "2026-10-02", cnt: 1, top_up: "5000.000000", consume: "0", refund: "0" },
+                ],
+                endOfDay: [
+                    { day: "2026-10-01", balance_eod: "8660.145000" },
+                    { day: "2026-10-02", balance_eod: "13660.145000" },
+                ],
+                opening: { balance_precise: 10000 },
+                closing: { balance_precise: 13660.145 },
+            })
+
+            const result = await service.getDailyStatements(
+                { start_time: "2026-09-30T16:00:00Z", end_time: "2026-10-31T16:00:00Z", offset: "+08:00" } as any,
+                asUser,
+            )
+
+            expect(result).toEqual({
+                user: "test_user_123",
+                opening_balance: 10000,
+                closing_balance: 13660.145,
+                days: [
+                    { date: "2026-10-01", count: 3, top_up: 0, consume: -1339.855, refund: 0, balance_eod: 8660.145 },
+                    { date: "2026-10-02", count: 1, top_up: 5000, consume: 0, refund: 0, balance_eod: 13660.145 },
+                ],
+            })
+        })
+
+        it("reports zeros for a window with no entries", async () => {
+            givenDailyReads({ totals: [], endOfDay: [] })
+
+            const result = await service.getDailyStatements(
+                { start_time: "2026-09-30T16:00:00Z", end_time: "2026-10-31T16:00:00Z" } as any,
+                asUser,
+            )
+
+            expect(result).toEqual({
+                user: "test_user_123",
+                opening_balance: 0,
+                closing_balance: 0,
+                days: [],
+            })
+        })
+
+        it("carries the opening balance into closing when the window has no entries", async () => {
+            givenDailyReads({ totals: [], endOfDay: [], opening: { balance_precise: 8660.145 }, closing: null })
+
+            const result = await service.getDailyStatements(
+                { start_time: "2026-09-30T16:00:00Z", end_time: "2026-10-31T16:00:00Z" } as any,
+                asUser,
+            )
+
+            expect(result.opening_balance).toBe(8660.145)
+            expect(result.closing_balance).toBe(8660.145)
+        })
+
+        it("returns an empty month for an unknown email instead of erroring", async () => {
+            (prisma as any).users.findUnique.mockResolvedValue(null)
+
+            const result = await service.getDailyStatements(
+                { email: "nobody@example.com", start_time: "2026-09-30T16:00:00Z" } as any,
+                { usernameShorted: "dev_123", developer_info: { tag: "test_widget" } } as any,
+            )
+
+            expect(result).toEqual({ user: "", opening_balance: 0, closing_balance: 0, days: [] })
         })
     })
 })

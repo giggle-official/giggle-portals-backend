@@ -17,6 +17,8 @@ import {
     CancelWidgetSubscriptionDto,
     ExpireFreeCreditIssueDto,
     ExpireFreeCreditIssueResponseDto,
+    GetDailyStatementQueryDto,
+    GetDailyStatementResponseDto,
     GetStatementQueryDto,
     GetStatementsResponseDto,
     IssueFreeCreditDto,
@@ -119,6 +121,22 @@ export class CreditController {
     @UseGuards(AuthGuard("jwt"))
     async getStatements(@Query() query: GetStatementQueryDto, @Req() req: Request) {
         return this.creditService.getStatements(query, req.user as UserJwtExtractDto)
+    }
+
+    @Get("/statement/daily")
+    @ApiOperation({
+        summary: "Daily totals for a balance statement",
+        description:
+            "One row per calendar day over the user's whole balance ledger, for a settlement month, plus the " +
+            "opening and closing balance. Amounts keep the ledger's signs, so spending is negative. `offset` " +
+            "decides which calendar day a statement falls on and defaults to UTC; a Beijing settlement month " +
+            "passes `+08:00`. A widget token holding `can_grant_credit_line` may read another user by `email`.",
+        tags: ["Credit"],
+    })
+    @ApiResponse({ type: GetDailyStatementResponseDto })
+    @UseGuards(AuthGuard("jwt"))
+    async getDailyStatements(@Query() query: GetDailyStatementQueryDto, @Req() req: Request) {
+        return this.creditService.getDailyStatements(query, req.user as UserJwtExtractDto)
     }
 
     @Post("/issue-free-credit")

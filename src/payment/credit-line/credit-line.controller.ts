@@ -9,6 +9,8 @@ import { UserJwtExtractDto } from "src/user/user.controller"
 import {
     CreditLineDto,
     GetCreditLinesResponseDto,
+    GetCreditLineDailyStatementQueryDto,
+    GetCreditLineDailyStatementResponseDto,
     GetCreditLineStatementQueryDto,
     GetCreditLineStatementsResponseDto,
     GrantCreditLineDto,
@@ -107,5 +109,24 @@ export class CreditLineController {
         @Req() req: Request,
     ): Promise<GetCreditLineStatementsResponseDto> {
         return this.creditLineService.getStatements(query, req.user as UserJwtExtractDto)
+    }
+
+    @Get("/statement/daily")
+    @ApiOperation({
+        summary: "Daily totals for a credit line statement",
+        description:
+            "One row per calendar day over the credit line's own ledger, for a settlement month. Carries the " +
+            "debt at the start and end of the window and each day's totals, so a month can be read without " +
+            "paging through every statement. `offset` decides which calendar day a statement falls on and " +
+            "defaults to UTC; a Beijing settlement month passes `+08:00`.",
+        tags: ["Credit Line"],
+    })
+    @ApiResponse({ type: GetCreditLineDailyStatementResponseDto })
+    @UseGuards(AuthGuard("jwt"))
+    async getCreditLineDailyStatement(
+        @Query() query: GetCreditLineDailyStatementQueryDto,
+        @Req() req: Request,
+    ): Promise<GetCreditLineDailyStatementResponseDto> {
+        return this.creditLineService.getDailyStatement(query, req.user as UserJwtExtractDto)
     }
 }

@@ -105,22 +105,110 @@ export class GetStatementQueryDto extends PaginationDto {
     widget_tag: string
 
     @ApiProperty({
-        description: "filter statements from this date (YYYY-MM-DD)",
+        description:
+            "Inclusive start of the window. RFC3339 with an offset (e.g. `2026-09-30T16:00:00Z`) or the older " +
+            "`YYYY-MM-DD`, which means midnight UTC of that day.",
         required: false,
-        example: "2026-03-01",
+        example: "2026-09-30T16:00:00Z",
     })
     @IsOptional()
     @IsString()
     start_time?: string
 
     @ApiProperty({
-        description: "filter statements until this date (YYYY-MM-DD)",
+        description:
+            "Exclusive end of the window. RFC3339 with an offset, or `YYYY-MM-DD`, which means the moment after " +
+            "that UTC day ends — the same set of rows the old inclusive filter returned.",
         required: false,
-        example: "2026-03-31",
+        example: "2026-10-31T16:00:00Z",
     })
     @IsOptional()
     @IsString()
     end_time?: string
+
+    @ApiProperty({
+        description:
+            "Read another user's balance statement. Required when calling with a widget JWT holding " +
+            "`can_grant_credit_line`; ignored for a user JWT, which always reads its own. The statement is the " +
+            "user's whole balance ledger, not one widget's slice of it.",
+        required: false,
+    })
+    @IsEmail()
+    @IsOptional()
+    email?: string
+}
+
+export class GetDailyStatementQueryDto {
+    @ApiProperty({
+        description: "Read another user's balance statement. Required with a widget JWT, ignored with a user JWT.",
+        required: false,
+    })
+    @IsEmail()
+    @IsOptional()
+    email?: string
+
+    @ApiProperty({
+        description: "Inclusive start of the window. RFC3339 with an offset, or `YYYY-MM-DD` for midnight UTC.",
+        required: false,
+        example: "2026-09-30T16:00:00Z",
+    })
+    @IsOptional()
+    @IsString()
+    start_time?: string
+
+    @ApiProperty({
+        description: "Exclusive end of the window. RFC3339 with an offset, or `YYYY-MM-DD` for the moment it ends.",
+        required: false,
+        example: "2026-10-31T16:00:00Z",
+    })
+    @IsOptional()
+    @IsString()
+    end_time?: string
+
+    @ApiProperty({
+        description:
+            "Which calendar day a statement falls on, as a fixed UTC offset. Defaults to `+00:00`; a Beijing " +
+            "settlement month passes `+08:00`.",
+        required: false,
+        example: "+08:00",
+    })
+    @IsOptional()
+    @IsString()
+    offset?: string
+}
+
+export class DailyCreditStatementRowDto {
+    @ApiProperty({ description: "The calendar day, `YYYY-MM-DD`, in the requested offset" })
+    date: string
+
+    @ApiProperty({ description: "How many statements fell on that day" })
+    count: number
+
+    @ApiProperty({ description: "Credit added that day (top ups and transfers in), signed as in the ledger" })
+    top_up: number
+
+    @ApiProperty({ description: "Credit spent that day, signed as in the ledger (negative)" })
+    consume: number
+
+    @ApiProperty({ description: "Credit returned that day, signed as in the ledger (positive)" })
+    refund: number
+
+    @ApiProperty({ description: "The balance at the end of that day" })
+    balance_eod: number
+}
+
+export class GetDailyStatementResponseDto {
+    @ApiProperty({ description: "The user the rows belong to" })
+    user: string
+
+    @ApiProperty({ description: "The balance at `start_time`, i.e. after the last entry before the window, or 0" })
+    opening_balance: number
+
+    @ApiProperty({ description: "The balance after the last entry inside the window, or 0 when it is empty" })
+    closing_balance: number
+
+    @ApiProperty({ type: () => DailyCreditStatementRowDto, isArray: true })
+    days: DailyCreditStatementRowDto[]
 }
 
 export class FreeCreditInvitedUserInfoDto {

@@ -7,6 +7,7 @@ jest.mock("../order/order.service")
 jest.mock("../../notification/notification.service")
 jest.mock("../settle/settle.service")
 jest.mock("../../notification/payment-notify.service")
+jest.mock("../../casl/casl-ability.factory/widget-casl-ability.factory")
 
 import { CreditService } from "./credit.service"
 import { PrismaService } from "../../common/prisma.service"
@@ -15,6 +16,7 @@ import { OrderService } from "../order/order.service"
 import { NotificationService } from "../../notification/notification.service"
 import { SettleService } from "../settle/settle.service"
 import { PaymentNotifyService } from "../../notification/payment-notify.service"
+import { WidgetCaslAbilityFactory } from "../../casl/casl-ability.factory/widget-casl-ability.factory"
 
 /**
  * The daily report is what suppliers are settled against, so the question it has
@@ -67,6 +69,7 @@ describe("CreditService - credit line in the daily report", () => {
                 NotificationService,
                 SettleService,
                 PaymentNotifyService,
+                { provide: WidgetCaslAbilityFactory, useValue: { createForWidget: jest.fn() } },
             ],
         }).compile()
 
