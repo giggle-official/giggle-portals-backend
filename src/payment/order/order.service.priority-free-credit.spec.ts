@@ -39,7 +39,7 @@ describe("OrderService - priority free credit issues", () => {
 
     beforeEach(async () => {
         mockTx = {
-            orders: { update: jest.fn().mockResolvedValue({}) },
+            orders: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
         }
 
         const module: TestingModule = await Test.createTestingModule({
@@ -123,6 +123,7 @@ describe("OrderService - priority free credit issues", () => {
                 current_status: OrderStatus.PENDING,
                 supported_payment_method: [PaymentMethod.CREDIT],
                 allow_free_credit: true,
+                allow_paid_credit: true,
                 priority_free_credit_issue_ids: null,
                 release_rewards_after_paid: false,
                 ...overrides,
@@ -144,7 +145,7 @@ describe("OrderService - priority free credit issues", () => {
 
             await service.payCreditOrder({ order_id: "order_1" }, {} as any)
 
-            expect(creditService.consumeCredit).toHaveBeenCalledWith(300, "order_1", {}, mockTx, true, [8, 7])
+            expect(creditService.consumeCredit).toHaveBeenCalledWith(300, "order_1", {}, mockTx, true, [8, 7], true)
         })
 
         it("hands an empty list for an order without ids", async () => {
@@ -152,7 +153,7 @@ describe("OrderService - priority free credit issues", () => {
 
             await service.payCreditOrder({ order_id: "order_1" }, {} as any)
 
-            expect(creditService.consumeCredit).toHaveBeenCalledWith(300, "order_1", {}, mockTx, true, [])
+            expect(creditService.consumeCredit).toHaveBeenCalledWith(300, "order_1", {}, mockTx, true, [], true)
         })
 
         it("passes both fields through so consumeCredit can refuse the pair", async () => {
@@ -160,7 +161,7 @@ describe("OrderService - priority free credit issues", () => {
 
             await service.payCreditOrder({ order_id: "order_1" }, {} as any)
 
-            expect(creditService.consumeCredit).toHaveBeenCalledWith(300, "order_1", {}, mockTx, false, [7])
+            expect(creditService.consumeCredit).toHaveBeenCalledWith(300, "order_1", {}, mockTx, false, [7], true)
         })
     })
 })

@@ -889,6 +889,7 @@ model orders {
   callback_url                   String?   @db.VarChar(1024)
   redirect_url                   String?   @db.VarChar(4096)
   allow_free_credit              Boolean?  @default(true)
+  allow_paid_credit              Boolean   @default(true)
   credit_paid_amount             Int?
   credit_paid_amount_precise     Decimal   @default(0) @db.Decimal(18, 6)
   paid_time                      DateTime? @db.DateTime(0)

@@ -747,7 +747,11 @@ export class CreditService {
         tx: Prisma.TransactionClient,
         allow_free_credit: boolean = true,
         priority_free_credit_issue_ids: number[] = [],
+        allow_paid_credit: boolean = true,
     ): Promise<{ free_credit_consumed: number; total_credit_consumed: number }> {
+        if (!allow_paid_credit && !allow_free_credit) {
+            throw new BadRequestException("allow_paid_credit and allow_free_credit cannot both be false")
+        }
         // Order creation refuses the pair already. Checked again here so an order
         // that carries both is refused rather than paid with its ids ignored.
         if (!allow_free_credit && priority_free_credit_issue_ids.length > 0) {
@@ -762,12 +766,16 @@ export class CreditService {
         // Sized against what the buckets will actually spend, not against the raw
         // balance: expired-but-unswept free credit still sits in
         // current_credit_balance and no bucket will touch it.
-        const { total, free, spendable } = await this.getSpendableBalance(userInfo.usernameShorted, tx)
+        const { total, free, spendable, freeSpendable } = await this.getSpendableBalance(userInfo.usernameShorted, tx)
 
         if (!allow_free_credit && total - free < amount) {
             throw new BadRequestException(
                 "This consumption is not allowed to use free credit and the total credit balance is not enough",
             )
+        }
+
+        if (!allow_paid_credit && freeSpendable < amount) {
+            throw new BadRequestException("Insufficient free credit balance")
         }
 
         if (allow_free_credit && spendable < amount) {
@@ -776,6 +784,7 @@ export class CreditService {
 
         const { free_credit_consumed } = await this.spendBalanceBuckets(tx, userInfo.usernameShorted, amount, {
             allowFreeCredit: allow_free_credit,
+            allowPaidCredit: allow_paid_credit,
             statementType: credit_statement_type.consume,
             orderId: order_id,
             priorityFreeCreditIssueIds: priority_free_credit_issue_ids,
@@ -874,6 +883,7 @@ export class CreditService {
         amount: number,
         options: {
             allowFreeCredit: boolean
+            allowPaidCredit?: boolean
             statementType: credit_statement_type
             orderId: string | null
             /** Set on a transfer: the account on the other side of it. */
@@ -888,6 +898,7 @@ export class CreditService {
     ): Promise<{ free_credit_consumed: number }> {
         const {
             allowFreeCredit,
+            allowPaidCredit = true,
             statementType,
             orderId,
             transferPeer = null,
@@ -898,33 +909,6 @@ export class CreditService {
         let freeCreditConsumed = 0
 
         const now = new Date()
-
-        const { total_credit_balance_precise, free_credit_balance_precise } = await this.getUserCredits(user, tx)
-
-        // The paid balance is not stored anywhere; it is whatever is left of
-        // current_credit_balance once the free and subscription buckets are taken out.
-        // The free subtrahend deliberately ignores expire_date: free credit that has
-        // expired but has not been swept yet is still counted in
-        // current_credit_balance, so filtering it here would overstate the paid
-        // balance and let the paid bucket consume more than the user actually paid
-        // for. Subscription credit does not expire, so the question does not arise
-        // for it.
-        const subscriptionOnBooks = toNumber(
-            (
-                await tx.widget_subscription_credit_issues.aggregate({
-                    _sum: { current_balance_precise: true },
-                    where: {
-                        user_id: user,
-                        current_balance_precise: { gt: 0 },
-                        is_issue: true,
-                    },
-                })
-            )._sum.current_balance_precise,
-        )
-
-        const paidCreditBalance = roundCredits(
-            Math.max(0, total_credit_balance_precise - free_credit_balance_precise - subscriptionOnBooks),
-        )
 
         const spendFreeCreditIssue = async (freeCredit: { id: number; balance_precise: Numeric }) => {
             const consumeAmount = Math.min(toNumber(freeCredit.balance_precise), needCreditConsumed)
@@ -953,7 +937,7 @@ export class CreditService {
 
         // Ahead of subscription and paid credit: the order names this credit
         // because it was given for what the order buys. Spending it leaves the
-        // paid balance computed above unchanged, since the total and the free
+        // paid balance unchanged, since the total and the free
         // balance fall by the same amount. An issue left with a balance means the
         // order is covered; one spent to zero drops out of the free walk below.
         if (allowFreeCredit && priorityFreeCreditIssueIds.length > 0) {
@@ -977,66 +961,95 @@ export class CreditService {
             }
         }
 
-        // No expire_date filter: subscription credit does not expire. `expire_date`
-        // is still recorded, and still orders the walk oldest-first, but it no
-        // longer decides what may be spent.
-        const widgetSubscriptionCredits = await tx.widget_subscription_credit_issues.findMany({
-            where: {
-                user_id: user,
-                current_balance_precise: { gt: 0 },
-                is_issue: true,
-            },
-            orderBy: {
-                expire_date: "asc",
-            },
-        })
+        if (allowPaidCredit && needCreditConsumed > 0) {
+            const { total_credit_balance_precise, free_credit_balance_precise } = await this.getUserCredits(user, tx)
 
-        for (const subscriptionCredit of widgetSubscriptionCredits) {
-            if (needCreditConsumed <= 0) {
-                break
+            // The paid balance is not stored anywhere; it is whatever is left of
+            // current_credit_balance once the free and subscription buckets are taken out.
+            // The free subtrahend deliberately ignores expire_date: free credit that has
+            // expired but has not been swept yet is still counted in
+            // current_credit_balance, so filtering it here would overstate the paid
+            // balance and let the paid bucket consume more than the user actually paid
+            // for. Subscription credit does not expire, so the question does not arise
+            // for it.
+            const subscriptionOnBooks = toNumber(
+                (
+                    await tx.widget_subscription_credit_issues.aggregate({
+                        _sum: { current_balance_precise: true },
+                        where: {
+                            user_id: user,
+                            current_balance_precise: { gt: 0 },
+                            is_issue: true,
+                        },
+                    })
+                )._sum.current_balance_precise,
+            )
+
+            const paidCreditBalance = roundCredits(
+                Math.max(0, total_credit_balance_precise - free_credit_balance_precise - subscriptionOnBooks),
+            )
+
+            // No expire_date filter: subscription credit does not expire. `expire_date`
+            // is still recorded, and still orders the walk oldest-first, but it no
+            // longer decides what may be spent.
+            const widgetSubscriptionCredits = await tx.widget_subscription_credit_issues.findMany({
+                where: {
+                    user_id: user,
+                    current_balance_precise: { gt: 0 },
+                    is_issue: true,
+                },
+                orderBy: {
+                    expire_date: "asc",
+                },
+            })
+
+            for (const subscriptionCredit of widgetSubscriptionCredits) {
+                if (needCreditConsumed <= 0) {
+                    break
+                }
+                const consumeAmount = Math.min(toNumber(subscriptionCredit.current_balance_precise), needCreditConsumed)
+                needCreditConsumed = roundCredits(needCreditConsumed - consumeAmount)
+
+                const userBalanceUpdated = await this.adjustUserBalance(tx, user, -consumeAmount)
+                await this.adjustSubscriptionBalance(tx, subscriptionCredit.id, -consumeAmount)
+
+                //create statement
+                await tx.credit_statements.create({
+                    data: {
+                        user: user,
+                        type: statementType,
+                        amount: legacyInt(consumeAmount * -1),
+                        amount_precise: consumeAmount * -1,
+                        balance: userBalanceUpdated.current_credit_balance,
+                        balance_precise: userBalanceUpdated.current_credit_balance_precise,
+                        is_subscription_credit: true,
+                        subscription_credit_issue_id: subscriptionCredit.id,
+                        order_id: orderId,
+                        transfer_peer: transferPeer,
+                    },
+                })
             }
-            const consumeAmount = Math.min(toNumber(subscriptionCredit.current_balance_precise), needCreditConsumed)
-            needCreditConsumed = roundCredits(needCreditConsumed - consumeAmount)
 
-            const userBalanceUpdated = await this.adjustUserBalance(tx, user, -consumeAmount)
-            await this.adjustSubscriptionBalance(tx, subscriptionCredit.id, -consumeAmount)
+            //consume paid credit before free credit
+            if (needCreditConsumed > 0 && paidCreditBalance > 0) {
+                const consumeAmount = Math.min(paidCreditBalance, needCreditConsumed)
+                needCreditConsumed = roundCredits(needCreditConsumed - consumeAmount)
 
-            //create statement
-            await tx.credit_statements.create({
-                data: {
-                    user: user,
-                    type: statementType,
-                    amount: legacyInt(consumeAmount * -1),
-                    amount_precise: consumeAmount * -1,
-                    balance: userBalanceUpdated.current_credit_balance,
-                    balance_precise: userBalanceUpdated.current_credit_balance_precise,
-                    is_subscription_credit: true,
-                    subscription_credit_issue_id: subscriptionCredit.id,
-                    order_id: orderId,
-                    transfer_peer: transferPeer,
-                },
-            })
-        }
+                const userBalanceUpdated = await this.adjustUserBalance(tx, user, -consumeAmount)
 
-        //consume paid credit before free credit
-        if (needCreditConsumed > 0 && paidCreditBalance > 0) {
-            const consumeAmount = Math.min(paidCreditBalance, needCreditConsumed)
-            needCreditConsumed = roundCredits(needCreditConsumed - consumeAmount)
-
-            const userBalanceUpdated = await this.adjustUserBalance(tx, user, -consumeAmount)
-
-            await tx.credit_statements.create({
-                data: {
-                    user: user,
-                    type: statementType,
-                    amount: legacyInt(consumeAmount * -1),
-                    amount_precise: consumeAmount * -1,
-                    balance: userBalanceUpdated.current_credit_balance,
-                    balance_precise: userBalanceUpdated.current_credit_balance_precise,
-                    order_id: orderId,
-                    transfer_peer: transferPeer,
-                },
-            })
+                await tx.credit_statements.create({
+                    data: {
+                        user: user,
+                        type: statementType,
+                        amount: legacyInt(consumeAmount * -1),
+                        amount_precise: consumeAmount * -1,
+                        balance: userBalanceUpdated.current_credit_balance,
+                        balance_precise: userBalanceUpdated.current_credit_balance_precise,
+                        order_id: orderId,
+                        transfer_peer: transferPeer,
+                    },
+                })
+            }
         }
 
         if (needCreditConsumed > 0 && allowFreeCredit) {
