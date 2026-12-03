@@ -275,6 +275,9 @@ export class OrderDto
     })
     allow_free_credit: boolean
 
+    @ApiProperty({ description: "Whether the order allows paid credit" })
+    allow_paid_credit: boolean
+
     @ApiProperty({
         description: "Free credit issue ids the order spends first when paid with credit",
     })
@@ -439,6 +442,7 @@ export class OrderDetailDto extends OmitType(OrderDto, [
     "buyback_fee_transferred",
     "refund_detail",
     "allow_free_credit",
+    "allow_paid_credit",
     "priority_free_credit_issue_ids",
     "settled",
     "settled_time",
@@ -632,6 +636,17 @@ export class CreateOrderDto {
     @IsOptional()
     @IsBoolean()
     allow_free_credit?: boolean
+
+    @ApiProperty({
+        description:
+            "When false, the order can only be paid in full with free credit. " +
+            "Requires free credit to be allowed and credit to be an eligible payment method.",
+        required: false,
+        default: true,
+    })
+    @IsOptional()
+    @IsBoolean()
+    allow_paid_credit?: boolean
 
     @ApiProperty({
         description:

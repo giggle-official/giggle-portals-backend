@@ -131,6 +131,10 @@ export class OrderService {
             is_credit_top_up: false,
         },
     ): Promise<OrderDetailDto> {
+        const allowPaidCredit = order.allow_paid_credit ?? true
+        if (!allowPaidCredit && order.allow_free_credit === false) {
+            throw new BadRequestException("allow_paid_credit and allow_free_credit cannot both be false")
+        }
         let userProfile: UserInfoDTO = null
         let appId = ""
         let widgetTag = ""
@@ -330,9 +334,16 @@ export class OrderService {
             }
         }
 
+        if (!allowPaidCredit) {
+            if (!paymentMethod.includes(PaymentMethod.CREDIT)) {
+                throw new BadRequestException("allow_paid_credit: false requires credit to be an allowed payment method")
+            }
+            paymentMethod = [PaymentMethod.CREDIT]
+        }
+
         //allow stripe payment if widget tag is in ALLOW_STRIPE_PAYMENT_WIDGETS and order is top up credit
         const allowStripePaymentWidgets = process.env.ALLOW_STRIPE_PAYMENT_WIDGETS?.split(",") || []
-        if (allowStripePaymentWidgets.includes(widgetTag) && options.is_credit_top_up) {
+        if (allowPaidCredit && allowStripePaymentWidgets.includes(widgetTag) && options.is_credit_top_up) {
             paymentMethod.push(PaymentMethod.STRIPE)
         }
 
@@ -374,7 +385,8 @@ export class OrderService {
                 from_source_link: sourceLink,
                 is_credit_top_up: options.is_credit_top_up,
                 sales_agent: await this.getSalesAgent(userProfile.usernameShorted),
-                allow_free_credit: order.allow_free_credit === undefined ? true : order.allow_free_credit,
+                allow_free_credit: allowPaidCredit ? order.allow_free_credit : true,
+                allow_paid_credit: allowPaidCredit,
                 ...(priorityFreeCreditIssueIds.length > 0
                     ? { priority_free_credit_issue_ids: priorityFreeCreditIssueIds }
                     : {}),
@@ -658,9 +670,11 @@ export class OrderService {
                 tx,
                 orderRecord.allow_free_credit,
                 priorityFreeCreditIssueIdsOf(orderRecord),
+                orderRecord.allow_paid_credit,
             )
-            await tx.orders.update({
-                where: { id: orderRecord.id },
+            // Roll back the debit if another request already paid or cancelled the order.
+            const { count } = await tx.orders.updateMany({
+                where: { id: orderRecord.id, current_status: OrderStatus.PENDING },
                 data: {
                     current_status: OrderStatus.COMPLETED,
                     credit_paid_amount: legacyInt(needCredits),
@@ -671,6 +685,9 @@ export class OrderService {
                     free_credit_paid_precise: free_credit_consumed,
                 },
             })
+            if (count === 0) {
+                throw new BadRequestException("Order is not pending")
+            }
         })
 
         await this.updateBindRewards(orderRecord) // we need update bind rewards price after paid
