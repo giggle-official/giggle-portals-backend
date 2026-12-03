@@ -10,6 +10,9 @@ import { CreditService } from "../credit/credit.service"
 import { hasCreditScale, roundCredits, toNumber } from "src/payment/money"
 import {
     CreditLineDto,
+    CreditLineDailyRowDto,
+    GetCreditLineDailyStatementQueryDto,
+    GetCreditLineDailyStatementResponseDto,
     GetCreditLinesResponseDto,
     GetCreditLineStatementQueryDto,
     GetCreditLineStatementsResponseDto,
@@ -19,6 +22,7 @@ import {
     WidgetCreditLineDto,
 } from "./credit-line.dto"
 import { v4 as uuidv4 } from "uuid"
+import { parseOffsetMinutes, parseStatementRange } from "src/common/statement-range"
 
 /**
  * Default ceiling on the limit a widget may grant one user. Generous because the
@@ -513,6 +517,17 @@ export class CreditLineService {
     ): Promise<GetCreditLineStatementsResponseDto> {
         const where = await this.resolveStatementScope(query, userInfo)
 
+        // Both bounds are optional and independent. `to` is exclusive, which is
+        // what makes two adjacent settlement months meet without repeating the
+        // statement that sits exactly on the boundary.
+        const range = parseStatementRange(query.from, query.to)
+        if (range.from || range.to) {
+            where.created_at = {
+                ...(range.from && { gte: range.from }),
+                ...(range.to && { lt: range.to }),
+            }
+        }
+
         const page = Math.max(1, parseInt(query.page?.toString()) || 1)
         const pageSize = Math.max(1, parseInt(query.page_size?.toString()) || 10)
 
@@ -521,7 +536,7 @@ export class CreditLineService {
                 where,
                 skip: (page - 1) * pageSize,
                 take: pageSize,
-                orderBy: { id: "desc" },
+                orderBy: { id: query.order === "asc" ? "asc" : "desc" },
             }),
             this.prisma.credit_line_statements.count({ where }),
         ])
@@ -539,6 +554,140 @@ export class CreditLineService {
                 created_at: statement.created_at,
             })),
         }
+    }
+
+    /**
+     * One row per calendar day over the credit line's own ledger.
+     *
+     * The settlement reads this instead of paging through every statement: a
+     * large account produces tens of thousands of rows a month, and the only
+     * figures the statement needs are the daily totals and the debt at each
+     * day's end. Days with no entries are omitted; the reader fills the gaps.
+     *
+     * The day boundary is a fixed offset (`+08:00` for a Beijing settlement
+     * month) rather than a time zone name, because a settlement period is
+     * defined by wall-clock days, not by whatever DST rule a region happens to
+     * follow.
+     */
+    async getDailyStatement(
+        query: GetCreditLineDailyStatementQueryDto,
+        userInfo: UserJwtExtractDto,
+    ): Promise<GetCreditLineDailyStatementResponseDto> {
+        const { user, widgetTag } = await this.resolveDailyScope(query, userInfo)
+        const range = parseStatementRange(query.from, query.to)
+        const offsetMinutes = parseOffsetMinutes(query.offset)
+
+        if (!user) {
+            return { user: "", widget_tag: widgetTag, opening_used: 0, closing_used: 0, days: [] }
+        }
+
+        // Validated as an integer by `parseOffsetMinutes`; `Prisma.raw` is used
+        // because MariaDB will not take a bound parameter inside INTERVAL.
+        const offsetSql = Prisma.raw(String(offsetMinutes))
+        const bounds = [
+            range.from ? Prisma.sql`AND created_at >= ${range.from}` : null,
+            range.to ? Prisma.sql`AND created_at < ${range.to}` : null,
+        ].filter((bound): bound is Prisma.Sql => bound !== null)
+        const boundsSql = bounds.length > 0 ? Prisma.join(bounds, " ") : Prisma.empty
+
+        const [totals, endOfDay, opening, closing] = await Promise.all([
+            this.prisma.$queryRaw<
+                Array<{ day: string; cnt: bigint | number; consume: unknown; repay: unknown; refund: unknown }>
+            >`
+                SELECT DATE_FORMAT(DATE_ADD(created_at, INTERVAL ${offsetSql} MINUTE), '%Y-%m-%d') AS day,
+                       COUNT(*) AS cnt,
+                       COALESCE(SUM(CASE WHEN type = 'consume' THEN -amount ELSE 0 END), 0) AS consume,
+                       COALESCE(SUM(CASE WHEN type = 'repay' THEN -amount ELSE 0 END), 0) AS repay,
+                       COALESCE(SUM(CASE WHEN type = 'refund' THEN amount ELSE 0 END), 0) AS refund
+                FROM credit_line_statements
+                WHERE user = ${user} AND widget_tag = ${widgetTag} AND created_at IS NOT NULL ${boundsSql}
+                GROUP BY day
+                ORDER BY day ASC
+            `,
+            this.prisma.$queryRaw<Array<{ day: string; used_eod: unknown }>>`
+                SELECT day, used_eod FROM (
+                    SELECT DATE_FORMAT(DATE_ADD(created_at, INTERVAL ${offsetSql} MINUTE), '%Y-%m-%d') AS day,
+                           used_after AS used_eod,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY DATE_FORMAT(DATE_ADD(created_at, INTERVAL ${offsetSql} MINUTE), '%Y-%m-%d')
+                               ORDER BY id DESC
+                           ) AS rn
+                    FROM credit_line_statements
+                    WHERE user = ${user} AND widget_tag = ${widgetTag} AND created_at IS NOT NULL ${boundsSql}
+                ) per_day
+                WHERE rn = 1
+            `,
+            range.from
+                ? this.prisma.credit_line_statements.findFirst({
+                      where: { user, widget_tag: widgetTag, created_at: { lt: range.from } },
+                      orderBy: { id: "desc" },
+                      select: { used_after: true },
+                  })
+                : null,
+            this.prisma.credit_line_statements.findFirst({
+                where: {
+                    user,
+                    widget_tag: widgetTag,
+                    ...(range.from || range.to
+                        ? {
+                              created_at: {
+                                  ...(range.from && { gte: range.from }),
+                                  ...(range.to && { lt: range.to }),
+                              },
+                          }
+                        : {}),
+                },
+                orderBy: { id: "desc" },
+                select: { used_after: true },
+            }),
+        ])
+
+        const usedByDay = new Map(endOfDay.map((row) => [row.day, toNumber(row.used_eod as never)]))
+        const days: CreditLineDailyRowDto[] = totals.map((row) => ({
+            date: row.day,
+            count: Number(row.cnt),
+            consume: toNumber(row.consume as never),
+            repay: toNumber(row.repay as never),
+            refund: toNumber(row.refund as never),
+            used_eod: usedByDay.get(row.day) ?? 0,
+        }))
+
+        return {
+            user,
+            widget_tag: widgetTag,
+            opening_used: opening ? toNumber(opening.used_after) : 0,
+            // No entry inside the window means the debt did not move, so it
+            // still stands at its opening value — reporting 0 would drop it.
+            closing_used: closing ? toNumber(closing.used_after) : opening ? toNumber(opening.used_after) : 0,
+            days,
+        }
+    }
+
+    /**
+     * The account and line a daily statement reads. A user caller names the
+     * widget, because one user can hold a line with each widget; a widget caller
+     * reads its own line and names the user by email.
+     */
+    private async resolveDailyScope(
+        query: GetCreditLineDailyStatementQueryDto,
+        userInfo: UserJwtExtractDto,
+    ): Promise<{ user: string; widgetTag: string }> {
+        const callerWidgetTag = userInfo.developer_info?.tag
+        if (!callerWidgetTag) {
+            if (!query.widget_tag) {
+                throw new BadRequestException("widget_tag is required")
+            }
+            return { user: userInfo.usernameShorted, widgetTag: query.widget_tag }
+        }
+
+        await this.assertWidgetMayLend(callerWidgetTag)
+        if (!query.email) {
+            throw new BadRequestException("email is required when reading a statement with a widget token")
+        }
+        const target = await this.prisma.users.findUnique({ where: { email: query.email } })
+        // Unknown email matches nothing rather than 404, the same choice
+        // `resolveStatementScope` makes.
+        return { user: target?.username_in_be ?? "", widgetTag: callerWidgetTag }
     }
 
     private async resolveStatementScope(

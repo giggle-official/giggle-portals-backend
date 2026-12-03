@@ -13,8 +13,11 @@ import {
     AdminReverseStatementDto,
     AdminReverseStatementResponseDto,
     AdminSetTransferLimitDto,
+    DailyCreditStatementRowDto,
     ExpireFreeCreditIssueDto,
     ExpireFreeCreditIssueResponseDto,
+    GetDailyStatementQueryDto,
+    GetDailyStatementResponseDto,
     GetStatementQueryDto,
     GetStatementsResponseDto,
     IssueFreeCreditDto,
@@ -38,6 +41,11 @@ import { OrderDetailDto, OrderStatus, PaymentMethod } from "src/payment/order/or
 import { OrderService } from "src/payment/order/order.service"
 import { UserService } from "src/user/user.service"
 import { credit_statement_type, free_credit_issue_type, orders, Prisma } from "@prisma/client"
+import { parseOffsetMinutes, parseStatementRange } from "src/common/statement-range"
+import {
+    WIDGET_PERMISSIONS_LIST,
+    WidgetCaslAbilityFactory,
+} from "src/casl/casl-ability.factory/widget-casl-ability.factory"
 import { Cron, CronExpression } from "@nestjs/schedule"
 import * as crypto from "crypto"
 import { v4 as uuidv4 } from "uuid"
@@ -203,6 +211,8 @@ export class CreditService {
 
         @Inject(forwardRef(() => SettleService))
         private readonly settleService: SettleService,
+
+        private readonly widgetCaslAbilityFactory: WidgetCaslAbilityFactory,
     ) {}
 
     async getUserCredits(userId: string, tx?: Prisma.TransactionClient): Promise<UserCreditBalanceDto> {
@@ -482,7 +492,7 @@ export class CreditService {
 
     async getStatements(query: GetStatementQueryDto, userInfo: UserJwtExtractDto): Promise<GetStatementsResponseDto> {
         const where: Prisma.credit_statementsWhereInput = {
-            user: userInfo.usernameShorted,
+            user: await this.resolveStatementUser(query.email, userInfo),
         }
 
         if (query.type) {
@@ -509,10 +519,15 @@ export class CreditService {
             ]
         }
 
-        if (query.start_time || query.end_time) {
+        // `end_time` used to be inclusive to the last millisecond of its day.
+        // `parseStatementRange` keeps that behaviour for the `YYYY-MM-DD` shape
+        // and makes the RFC3339 shape a plain half-open bound, so two adjacent
+        // settlement months meet without repeating the boundary row.
+        const range = parseStatementRange(query.start_time, query.end_time)
+        if (range.from || range.to) {
             where.created_at = {
-                ...(query.start_time && { gte: new Date(`${query.start_time}T00:00:00.000Z`) }),
-                ...(query.end_time && { lte: new Date(`${query.end_time}T23:59:59.999Z`) }),
+                ...(range.from && { gte: range.from }),
+                ...(range.to && { lt: range.to }),
             }
         }
 
@@ -594,6 +609,135 @@ export class CreditService {
             })),
             count: total,
         }
+    }
+
+    /**
+     * One row per calendar day over the user's whole balance ledger.
+     *
+     * The settlement needs to know whether a month's spending came out of the
+     * balance or off a credit line, and `balance_precise` on each statement is
+     * the balance after it — so a day's last row is the day-end balance. The
+     * signs stay as the ledger stores them (spending negative), because the two
+     * ledgers are reconciled against each other and re-deriving a sign on one
+     * side only invites a mismatch.
+     */
+    async getDailyStatements(
+        query: GetDailyStatementQueryDto,
+        userInfo: UserJwtExtractDto,
+    ): Promise<GetDailyStatementResponseDto> {
+        const user = await this.resolveStatementUser(query.email, userInfo)
+        const range = parseStatementRange(query.start_time, query.end_time)
+        const offsetMinutes = parseOffsetMinutes(query.offset)
+
+        if (!user) {
+            return { user: "", opening_balance: 0, closing_balance: 0, days: [] }
+        }
+
+        // Validated as an integer by `parseOffsetMinutes`; MariaDB will not take
+        // a bound parameter inside INTERVAL.
+        const offsetSql = Prisma.raw(String(offsetMinutes))
+        const bounds = [
+            range.from ? Prisma.sql`AND created_at >= ${range.from}` : null,
+            range.to ? Prisma.sql`AND created_at < ${range.to}` : null,
+        ].filter((bound): bound is Prisma.Sql => bound !== null)
+        const boundsSql = bounds.length > 0 ? Prisma.join(bounds, " ") : Prisma.empty
+
+        const [totals, endOfDay, opening, closing] = await Promise.all([
+            this.prisma.$queryRaw<
+                Array<{ day: string; cnt: bigint | number; top_up: unknown; consume: unknown; refund: unknown }>
+            >`
+                SELECT DATE_FORMAT(DATE_ADD(created_at, INTERVAL ${offsetSql} MINUTE), '%Y-%m-%d') AS day,
+                       COUNT(*) AS cnt,
+                       COALESCE(SUM(CASE WHEN type IN ('top_up', 'transfer_in') THEN amount_precise ELSE 0 END), 0) AS top_up,
+                       COALESCE(SUM(CASE WHEN type = 'consume' THEN amount_precise ELSE 0 END), 0) AS consume,
+                       COALESCE(SUM(CASE WHEN type = 'refund' THEN amount_precise ELSE 0 END), 0) AS refund
+                FROM credit_statements
+                WHERE user = ${user} AND created_at IS NOT NULL ${boundsSql}
+                GROUP BY day
+                ORDER BY day ASC
+            `,
+            this.prisma.$queryRaw<Array<{ day: string; balance_eod: unknown }>>`
+                SELECT day, balance_eod FROM (
+                    SELECT DATE_FORMAT(DATE_ADD(created_at, INTERVAL ${offsetSql} MINUTE), '%Y-%m-%d') AS day,
+                           balance_precise AS balance_eod,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY DATE_FORMAT(DATE_ADD(created_at, INTERVAL ${offsetSql} MINUTE), '%Y-%m-%d')
+                               ORDER BY id DESC
+                           ) AS rn
+                    FROM credit_statements
+                    WHERE user = ${user} AND created_at IS NOT NULL ${boundsSql}
+                ) per_day
+                WHERE rn = 1
+            `,
+            range.from
+                ? this.prisma.credit_statements.findFirst({
+                      where: { user, created_at: { lt: range.from } },
+                      orderBy: { id: "desc" },
+                      select: { balance_precise: true },
+                  })
+                : null,
+            this.prisma.credit_statements.findFirst({
+                where: {
+                    user,
+                    ...(range.from || range.to
+                        ? {
+                              created_at: {
+                                  ...(range.from && { gte: range.from }),
+                                  ...(range.to && { lt: range.to }),
+                              },
+                          }
+                        : {}),
+                },
+                orderBy: { id: "desc" },
+                select: { balance_precise: true },
+            }),
+        ])
+
+        const balanceByDay = new Map(endOfDay.map((row) => [row.day, toNumber(row.balance_eod as never)]))
+        const days: DailyCreditStatementRowDto[] = totals.map((row) => ({
+            date: row.day,
+            count: Number(row.cnt),
+            top_up: toNumber(row.top_up as never),
+            consume: toNumber(row.consume as never),
+            refund: toNumber(row.refund as never),
+            balance_eod: balanceByDay.get(row.day) ?? 0,
+        }))
+
+        return {
+            user,
+            opening_balance: opening ? toNumber(opening.balance_precise) : 0,
+            // A window with no entries leaves the balance where it opened.
+            closing_balance: closing ? toNumber(closing.balance_precise) : opening ? toNumber(opening.balance_precise) : 0,
+            days,
+        }
+    }
+
+    /**
+     * Whose statement a read is for.
+     *
+     * A user token only ever reads its own ledger. A widget token may read
+     * another user's, but only if it holds `can_grant_credit_line` — the same
+     * bit that lets it lend against that user — and it must name the user by
+     * email. An unknown email matches nothing instead of 404, so a typo reads
+     * as an empty month rather than an error that has to be told apart from a
+     * missing account.
+     */
+    private async resolveStatementUser(email: string | undefined, userInfo: UserJwtExtractDto): Promise<string> {
+        const widgetTag = userInfo.developer_info?.tag
+        if (!widgetTag) {
+            return userInfo.usernameShorted
+        }
+
+        const abilities = await this.widgetCaslAbilityFactory.createForWidget(widgetTag)
+        if (!abilities.can(WIDGET_PERMISSIONS_LIST.CAN_GRANT_CREDIT_LINE)) {
+            throw new ForbiddenException("This widget is not allowed to read another user's balance statement")
+        }
+        if (!email) {
+            throw new BadRequestException("email is required when reading a statement with a widget token")
+        }
+
+        const target = await this.prisma.users.findUnique({ where: { email } })
+        return target?.username_in_be ?? ""
     }
 
     async consumeCredit(

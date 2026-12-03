@@ -164,6 +164,38 @@ export class GetCreditLineStatementQueryDto extends PaginationDto {
     @IsEmail()
     @IsOptional()
     email?: string
+
+    @ApiProperty({
+        description:
+            "Only statements created at or after this moment. RFC3339 with an offset, or `YYYY-MM-DD` meaning " +
+            "midnight UTC. Omitted means no lower bound.",
+        required: false,
+        example: "2026-09-30T16:00:00Z",
+    })
+    @IsString()
+    @IsOptional()
+    from?: string
+
+    @ApiProperty({
+        description:
+            "Only statements created before this moment (exclusive). RFC3339 with an offset, or `YYYY-MM-DD` " +
+            "meaning the end of that UTC day, which is how the old inclusive filter behaved.",
+        required: false,
+        example: "2026-10-31T16:00:00Z",
+    })
+    @IsString()
+    @IsOptional()
+    to?: string
+
+    @ApiProperty({
+        description: "Statement order by id. Defaults to `desc`, newest first.",
+        enum: ["asc", "desc"],
+        required: false,
+        example: "asc",
+    })
+    @IsString()
+    @IsOptional()
+    order?: "asc" | "desc"
 }
 
 export class CreditLineStatementDto {
@@ -225,4 +257,91 @@ export class GetCreditLineStatementsResponseDto {
         isArray: true,
     })
     statements: CreditLineStatementDto[]
+}
+
+export class GetCreditLineDailyStatementQueryDto {
+    @ApiProperty({
+        description:
+            "The user whose credit line to aggregate. Required when calling with a widget JWT, ignored otherwise.",
+        required: false,
+    })
+    @IsEmail()
+    @IsOptional()
+    email?: string
+
+    @ApiProperty({
+        description:
+            "The line's widget. Required when calling with a user JWT, ignored otherwise: a widget always " +
+            "aggregates its own line.",
+        required: false,
+    })
+    @IsString()
+    @IsOptional()
+    widget_tag?: string
+
+    @ApiProperty({
+        description: "Only statements created at or after this moment. RFC3339, or `YYYY-MM-DD` for midnight UTC.",
+        required: false,
+        example: "2026-09-30T16:00:00Z",
+    })
+    @IsString()
+    @IsOptional()
+    from?: string
+
+    @ApiProperty({
+        description: "Only statements created before this moment (exclusive). RFC3339, or `YYYY-MM-DD` for its end.",
+        required: false,
+        example: "2026-10-31T16:00:00Z",
+    })
+    @IsString()
+    @IsOptional()
+    to?: string
+
+    @ApiProperty({
+        description:
+            "Which calendar day a statement falls on, as a fixed UTC offset. Defaults to `+00:00`; a Beijing " +
+            "settlement month passes `+08:00`.",
+        required: false,
+        example: "+08:00",
+    })
+    @IsString()
+    @IsOptional()
+    offset?: string
+}
+
+export class CreditLineDailyRowDto {
+    @ApiProperty({ description: "The calendar day, `YYYY-MM-DD`, in the requested offset" })
+    date: string
+
+    @ApiProperty({ description: "How many statements fell on that day" })
+    count: number
+
+    @ApiProperty({ description: "Credit spent off the line that day, as a positive amount" })
+    consume: number
+
+    @ApiProperty({ description: "Debt paid off with real credit that day, as a positive amount" })
+    repay: number
+
+    @ApiProperty({ description: "Credit that came back that day, as a positive amount" })
+    refund: number
+
+    @ApiProperty({ description: "The outstanding debt on the line at the end of that day" })
+    used_eod: number
+}
+
+export class GetCreditLineDailyStatementResponseDto {
+    @ApiProperty({ description: "The user the rows belong to" })
+    user: string
+
+    @ApiProperty({ description: "The credit line's widget" })
+    widget_tag: string
+
+    @ApiProperty({ description: "The outstanding debt at `from`, i.e. the last entry before the window, or 0" })
+    opening_used: number
+
+    @ApiProperty({ description: "The outstanding debt after the last entry inside the window, or 0 when it is empty" })
+    closing_used: number
+
+    @ApiProperty({ type: () => CreditLineDailyRowDto, isArray: true })
+    days: CreditLineDailyRowDto[]
 }
