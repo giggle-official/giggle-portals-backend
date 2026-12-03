@@ -496,8 +496,13 @@ export class RewardPoolOnChainService {
             __authToken: this.authToken,
         }
         try {
+            // The burn rate decorates a pool listing; it must never hold a
+            // request open. The client-wide timeout is 180s for the on-chain
+            // writes, and a stalled RPC would otherwise keep order detail,
+            // order list and pay-with-credit waiting long after the caller has
+            // given up. A miss reads as null, which the DTO already allows.
             const response: AxiosResponse<RpcResponseDto<{ rate: number }>> = await lastValueFrom(
-                this.rewardOnChainHttpService.post(this.rpcUrl + func, requestParams),
+                this.rewardOnChainHttpService.post(this.rpcUrl + func, requestParams, { timeout: 3000 }),
             )
             if (!response.data?.isSucc || response.data?.res?.rate === undefined) {
                 // this.logger.error(
