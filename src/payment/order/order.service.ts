@@ -1054,16 +1054,39 @@ export class OrderService {
         return await this.mapOrderDetail(orderRefunded)
     }
 
+    /**
+     * Runs one step of order mapping and logs it when it is slow.
+     *
+     * Order detail and order list both map every order they return, and each
+     * mapping reaches outside the order row: the reward pool, the source link
+     * and its app. A stall in any of them looks identical from the client —
+     * the request simply never answers — so the log names the step and how
+     * long it took. Only slow steps are logged; the fast path stays silent.
+     */
+    private async timeStep<T>(label: string, orderId: string, run: () => Promise<T>): Promise<T> {
+        const startedAt = Date.now()
+        try {
+            return await run()
+        } finally {
+            const elapsed = Date.now() - startedAt
+            if (elapsed >= 1000) {
+                this.logger.warn(`order ${orderId}: ${label} took ${elapsed}ms`)
+            }
+        }
+    }
+
     async mapOrderDetail(data: orders): Promise<OrderDetailDto> {
         const orderUrl = `${process.env.FRONTEND_URL}/order?orderId=${data.order_id}`
         const snapshot = data.rewards_model_snapshot as unknown as RewardSnapshotDto
         let current_reward_pool_detail = null
         if (snapshot?.token) {
-            const rewardPool = await this.rewardsPoolService.getPools({
-                token: snapshot.token,
-                page: "1",
-                page_size: "1",
-            })
+            const rewardPool = await this.timeStep("reward pool lookup", data.order_id, () =>
+                this.rewardsPoolService.getPools({
+                    token: snapshot.token,
+                    page: "1",
+                    page_size: "1",
+                }),
+            )
             current_reward_pool_detail = rewardPool?.pools?.length > 0 ? rewardPool?.pools[0] : null
         }
         const order = {
@@ -1096,7 +1119,9 @@ export class OrderService {
             release_rewards_after_paid: data.release_rewards_after_paid,
             order_url: orderUrl,
             from_source_link: data.from_source_link,
-            source_link_summary: await this.linkService.getLinkSummary(data.from_source_link),
+            source_link_summary: await this.timeStep("source link summary", data.order_id, () =>
+                this.linkService.getLinkSummary(data.from_source_link),
+            ),
             current_reward_pool_detail: current_reward_pool_detail,
             // Null is preserved rather than floored to 0: an order never paid with
             // credit has always reported `null` here, and turning that into `0` would
@@ -1122,7 +1147,12 @@ export class OrderService {
             buyback_after_paid: data.buyback_after_paid,
         }
 
-        return { ...order, estimated_rewards: await this.mapEstimatedRewards(order) }
+        return {
+            ...order,
+            estimated_rewards: await this.timeStep("estimated rewards", data.order_id, () =>
+                this.mapEstimatedRewards(order),
+            ),
+        }
     }
 
     async getSalesAgent(orderCreator: string): Promise<string> {
