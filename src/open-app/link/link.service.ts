@@ -1,4 +1,4 @@
-import { BadRequestException, forwardRef, Inject, Injectable } from "@nestjs/common"
+import { BadRequestException, forwardRef, Inject, Injectable, Logger } from "@nestjs/common"
 import {
     BindDeviceRequestDto,
     CreateLinkRequestDto,
@@ -15,6 +15,7 @@ import { HttpService } from "@nestjs/axios"
 import { lastValueFrom } from "rxjs"
 @Injectable()
 export class LinkService {
+    private readonly logger = new Logger(LinkService.name)
     public shortLinkServiceEndpoint = ""
     public shortLinkServiceApiKey = ""
     constructor(
@@ -224,7 +225,22 @@ export class LinkService {
             },
             created_at: link.created_at,
             updated_at: link.updated_at,
-            app_info: await this.appService.getAppDetail(link.app_id, null),
+            app_info: await this.timeStep("link app detail", link.unique_str, () =>
+                this.appService.getAppDetail(link.app_id, null),
+            ),
+        }
+    }
+
+    /** Logs one link-resolution step when it is slow enough to explain a stalled order read. */
+    private async timeStep<T>(label: string, linkId: string, run: () => Promise<T>): Promise<T> {
+        const startedAt = Date.now()
+        try {
+            return await run()
+        } finally {
+            const elapsed = Date.now() - startedAt
+            if (elapsed >= 1000) {
+                this.logger.warn(`link ${linkId}: ${label} took ${elapsed}ms`)
+            }
         }
     }
 
