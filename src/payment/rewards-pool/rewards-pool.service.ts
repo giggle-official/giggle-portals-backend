@@ -45,6 +45,7 @@ import { CreateIpTokenGiggleResponseDto } from "src/web3/giggle/giggle.dto"
 import { RewardPoolOnChainService } from "src/web3/reward-pool-on-chain/reward-pool-on-chain.service"
 import { TransactionDto } from "src/web3/reward-pool-on-chain/reward-pool-on-chain.dto"
 import { v4 as uuidv4 } from "uuid"
+import { rewardsRetired } from "./rewards-retired"
 
 @Injectable()
 export class RewardsPoolService {
@@ -66,6 +67,7 @@ export class RewardsPoolService {
         private readonly rewardPoolOnChainService: RewardPoolOnChainService,
     ) {}
     async createPool(body: CreateRewardsPoolDto, user: UserJwtExtractDto): Promise<PoolResponseDto> {
+        throw rewardsRetired()
         const poolExists = await this.prisma.reward_pools.findFirst({
             where: {
                 token: body.token,
@@ -147,6 +149,7 @@ export class RewardsPoolService {
     }
 
     async updatePool(body: UpdateRewardsPoolDto, user: UserJwtExtractDto): Promise<PoolResponseDto> {
+        throw rewardsRetired()
         const poolExists = await this.prisma.reward_pools.findFirst({
             where: {
                 token: body.token,
@@ -191,6 +194,7 @@ export class RewardsPoolService {
     }
 
     async injectTokens(body: InjectTokensDto, user: UserJwtExtractDto): Promise<PoolResponseDto> {
+        throw rewardsRetired()
         const poolExists = await this.prisma.reward_pools.findFirst({
             where: { token: body.token, owner: user.usernameShorted },
         })
@@ -238,6 +242,7 @@ export class RewardsPoolService {
     }
 
     async injectTokensFromAnotherWallet(body: InjectTokensFromAnotherWalletDto): Promise<PoolResponseDto> {
+        throw rewardsRetired()
         const poolExists = await this.prisma.reward_pools.findFirst({
             where: { token: body.token },
         })
@@ -664,6 +669,7 @@ ORDER BY d.date;`
     }
 
     async airdrop(body: RequestAirdropDto, user: UserJwtExtractDto): Promise<AirdropResponseDto> {
+        throw rewardsRetired()
         if (body.request_id) {
             const statement = await this.prisma.reward_pool_statement.findFirst({
                 where: {
@@ -908,11 +914,10 @@ ORDER BY d.date;`
     }
 
     async mapToPoolData(data: Pool & { reward_pool_limit_offer: reward_pool_limit_offer[] }): Promise<PoolResponseDto> {
-        //get buyback burn ratio
-        const buybackBurnRatio = await this.rewardPoolOnChainService.getBuybackBurnRatio(data.token)
+        // Rewards are retired: the burn ratio lives behind an RPC node that is no longer reachable.
         return {
             id: data.id,
-            buyback_burn_ratio: buybackBurnRatio,
+            buyback_burn_ratio: null,
             token: data.token,
             ticker: data.ticker,
             owner: data.owner,
@@ -970,6 +975,8 @@ ORDER BY d.date;`
 
     //create rewards pool if not exists
     async createRewardsPool(ip_id: number): Promise<void> {
+        // Rewards are retired: new tokens no longer get a pool.
+        return
         const ip = await this.prisma.ip_library.findUnique({
             where: {
                 token_info: {

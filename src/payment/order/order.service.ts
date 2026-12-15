@@ -138,8 +138,6 @@ export class OrderService {
         let userProfile: UserInfoDTO = null
         let appId = ""
         let widgetTag = ""
-        let relatedRewardId = null
-        let rewardsModelSnapshot = null
         let orderId = uuidv4()
 
         const isDeveloperRequester = requester.developer_info ? true : false
@@ -211,73 +209,6 @@ export class OrderService {
 
         if (!appBindIp) {
             throw new BadRequestException("App bind ip not found")
-        }
-
-        if (options.related_to_reward_pool) {
-            //if relate reward pool is true, we need relate the reward pool to the order
-            if (order.reward_token) {
-                const pool = await this.rewardsPoolService.getPools({
-                    token: order.reward_token,
-                    page: "1",
-                    page_size: "1",
-                })
-                if (!pool || pool.pools.length === 0) {
-                    throw new BadRequestException("Rewards token not found")
-                }
-
-                const tokenIp = await this.prisma.ip_library.findFirst({
-                    where: {
-                        token_mint: order.reward_token,
-                    },
-                })
-
-                if (!tokenIp) {
-                    throw new BadRequestException("Can not find ip info for this rewards token")
-                }
-
-                const IpRelations = await this.prisma.ip_library_child.findFirst({
-                    where: {
-                        ip_id: tokenIp.id,
-                    },
-                })
-
-                if (tokenIp.id !== appBindIp.ip_id && IpRelations?.parent_ip !== appBindIp.ip_id) {
-                    throw new ForbiddenException("This ip is not allowed to be use in current app")
-                }
-
-                relatedRewardId = pool.pools[0].id
-
-                //process rewards_model
-                if (isDeveloperRequester && order.rewards_model) {
-                    rewardsModelSnapshot = await this.processDeveloperSpecifiedRewardSnapshot(
-                        widgetTag,
-                        order.rewards_model,
-                        pool.pools[0],
-                    )
-                } else {
-                    rewardsModelSnapshot = await this.rewardsPoolService.getRewardSnapshot(pool.pools[0].token)
-                }
-            } else {
-                const rewardPool = await this.rewardsPoolService.getPools({
-                    app_id: appId,
-                    page: "1",
-                    page_size: "1",
-                })
-                if (rewardPool && rewardPool.pools.length > 0) {
-                    relatedRewardId = rewardPool?.pools?.[0]?.id
-                    if (isDeveloperRequester && order.rewards_model) {
-                        rewardsModelSnapshot = await this.processDeveloperSpecifiedRewardSnapshot(
-                            widgetTag,
-                            order.rewards_model,
-                            rewardPool?.pools?.[0],
-                        )
-                    } else {
-                        rewardsModelSnapshot = await this.rewardsPoolService.getRewardSnapshot(
-                            rewardPool?.pools?.[0]?.token,
-                        )
-                    }
-                }
-            }
         }
 
         //process costs allocation
@@ -371,12 +302,11 @@ export class OrderService {
                 item: order.item || widgetTag,
                 description: order.description,
                 metadata: order?.metadata || {},
-                buyback_after_paid: order?.buyback_after_paid,
-                related_reward_id: relatedRewardId,
-                rewards_model_snapshot: rewardsModelSnapshot as any,
+                // Rewards are retired: orders never bind a pool, buy back, or release rewards.
+                buyback_after_paid: false,
                 costs_allocation: costsAllocation as any,
                 ip_holder_revenue_reallocation: ipHolderRevenueReallocation as any,
-                release_rewards_after_paid: order?.release_rewards_after_paid,
+                release_rewards_after_paid: false,
                 current_status: OrderStatus.PENDING,
                 supported_payment_method: paymentMethod,
                 redirect_url: order.redirect_url,
@@ -432,6 +362,8 @@ export class OrderService {
         if (!order) {
             throw new BadRequestException("Order not found")
         }
+        // Rewards are retired: accept the call and leave the order untouched.
+        return await this.mapOrderDetail(order)
         if (order.current_status === OrderStatus.REWARDS_RELEASED) {
             throw new BadRequestException("Order rewards already released")
         }
@@ -1724,6 +1656,8 @@ export class OrderService {
     }
 
     async updateBindRewards(order: orders) {
+        // Rewards are retired: skip the token price lookup after payment.
+        return
         const orderRecord = await this.prisma.orders.findUnique({
             where: { order_id: order.order_id },
         })
@@ -1908,6 +1842,8 @@ export class OrderService {
         if (!orderRecord || !orderRecord.app_id) {
             throw new NotFoundException("Order not found")
         }
+        // Rewards are retired: accept the call and leave the order untouched.
+        return await this.mapOrderDetail(orderRecord)
         if (![OrderStatus.COMPLETED, OrderStatus.PENDING].includes(orderRecord.current_status as OrderStatus)) {
             throw new BadRequestException("Order is not completed or pending")
         }
@@ -1979,6 +1915,8 @@ export class OrderService {
             this.logger.error(`Order ${order_id} not found`)
             throw new NotFoundException("Order not found")
         }
+        // Rewards are retired: the widget-facing release answers with nothing released.
+        return []
         // `releaseRewards` refuses these too; repeated here so the widget-facing
         // endpoint answers with a reason instead of an empty array.
         if (orderRecord.paid_method === PaymentMethod.CREDIT_LINE) {
@@ -2018,6 +1956,8 @@ export class OrderService {
     }
 
     async releaseRewards(order: ReleaseRewardsDto, unitPrice: Decimal = null): Promise<OrderRewardsDto[]> {
+        // Rewards are retired: no order releases rewards any more, whatever path calls this.
+        return []
         const { order_id } = order
         const orderRecord = await this.prisma.orders.findUnique({
             where: { order_id: order_id },

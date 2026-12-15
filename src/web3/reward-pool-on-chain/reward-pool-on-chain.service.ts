@@ -24,8 +24,6 @@ import { lastValueFrom } from "rxjs"
 import { GiggleService } from "../giggle/giggle.service"
 import { UserJwtExtractDto } from "src/user/user.controller"
 import { Prisma, reward_pool_on_chain_status, reward_pool_type } from "@prisma/client"
-import { CronExpression } from "@nestjs/schedule"
-import { Cron } from "@nestjs/schedule"
 import { OrderStatus, PaymentMethod } from "src/payment/order/order.dto"
 import { Decimal } from "@prisma/client/runtime/library"
 import { RewardAllocateRatio, RewardAllocateRoles, RewardSnapshotDto } from "src/payment/rewards-pool/rewards-pool.dto"
@@ -581,7 +579,6 @@ export class RewardPoolOnChainService {
     }
 
     //push current reward pool to chain
-    @Cron(CronExpression.EVERY_MINUTE)
     async pushToChain() {
         if (process.env.TASK_SLOT != "1" || process.env.SC_UPDATING == "true") return
 
@@ -654,7 +651,6 @@ export class RewardPoolOnChainService {
     }
 
     //process withdraw token of history record
-    @Cron(CronExpression.EVERY_MINUTE)
     async processWithdrawToken() {
         if (process.env.TASK_SLOT != "1" || process.env.SC_UPDATING == "true") return
 
@@ -1169,7 +1165,6 @@ export class RewardPoolOnChainService {
     }
 
     //check balance with chain
-    @Cron(CronExpression.EVERY_DAY_AT_5AM)
     async settlePoolBalanceWithChain() {
         if (process.env.TASK_SLOT != "1" || process.env.SC_UPDATING == "true") return
         if (process.env.ENV != "product") return
@@ -1234,7 +1229,6 @@ export class RewardPoolOnChainService {
     }
 
     //settle with chain
-    @Cron(CronExpression.EVERY_DAY_AT_4AM)
     //@Cron(CronExpression.EVERY_MINUTE)
     async settleWithChain() {
         if (process.env.TASK_SLOT != "1" || process.env.SC_UPDATING == "true") return
@@ -1393,7 +1387,6 @@ export class RewardPoolOnChainService {
         }
     }
 
-    @Cron(CronExpression.EVERY_10_MINUTES)
     //@Cron(CronExpression.EVERY_5_MINUTES)
     async createBuyBackOrders() {
         if (process.env.TASK_SLOT != "1" || process.env.SC_UPDATING == "true") return
@@ -1712,7 +1705,6 @@ export class RewardPoolOnChainService {
     }
 
     //check buyback result
-    @Cron(CronExpression.EVERY_5_MINUTES)
     async checkBuybackResult() {
         if (process.env.TASK_SLOT != "1" || process.env.SC_UPDATING == "true") return
         if (await UtilitiesService.checkTaskRunning(this.onChainTaskId, TASK_IDS.CHECK_BUYBACK_RESULT)) {
@@ -1843,7 +1835,6 @@ export class RewardPoolOnChainService {
     }
 
     //check reward pool balance every 10 minutes
-    @Cron(CronExpression.EVERY_10_MINUTES)
     async checkRewardPoolBalance() {
         if (process.env.TASK_SLOT != "1" || process.env.SC_UPDATING == "true") {
             return
@@ -1879,7 +1870,6 @@ export class RewardPoolOnChainService {
     }
 
     //settle statement
-    @Cron(CronExpression.EVERY_5_MINUTES)
     async rewardToChain() {
         if (process.env.TASK_SLOT != "1" || process.env.SC_UPDATING == "true") return
 
@@ -1935,7 +1925,6 @@ export class RewardPoolOnChainService {
     }
 
     //update buyback wallet
-    @Cron(CronExpression.EVERY_5_MINUTES)
     async updateBuybackWallet() {
         if (process.env.TASK_SLOT != "1" || process.env.SC_UPDATING == "true") return
         const taskId = TASK_IDS.UPDATE_BUYBACK_WALLET

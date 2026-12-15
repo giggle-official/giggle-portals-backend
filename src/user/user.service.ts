@@ -48,6 +48,7 @@ import sharp from "sharp"
 import { CreditService } from "src/payment/credit/credit.service"
 import { toNumber } from "src/payment/money"
 import { SettleService } from "src/payment/settle/settle.service"
+import { rewardsRetired } from "src/payment/rewards-pool/rewards-retired"
 import { Cron, CronExpression } from "@nestjs/schedule"
 
 @Injectable()
@@ -319,6 +320,7 @@ export class UserService {
 
     //claim rewards
     async claimRewards(userInfo: UserJwtExtractDto, body: ClaimRewardsDto): Promise<ClaimRewardsHistoryListDto> {
+        throw rewardsRetired()
         const user = await this.prisma.users.findUnique({
             where: {
                 username_in_be: userInfo.usernameShorted,
