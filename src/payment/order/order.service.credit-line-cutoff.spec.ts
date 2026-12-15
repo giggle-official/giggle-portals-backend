@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-unused-vars */
 import { readFileSync } from "fs"
 import { join } from "path"
-import { BadRequestException } from "@nestjs/common"
+import { NotFoundException } from "@nestjs/common"
 import { stripeToken } from "nestjs-stripe"
 import { Test, TestingModule } from "@nestjs/testing"
 import { HttpService } from "@nestjs/axios"
@@ -91,62 +91,41 @@ describe("OrderService - credit line orders release nothing downstream", () => {
         prisma.reward_pools = { findFirst: jest.fn().mockResolvedValue(null) }
     })
 
+    // Rewards are retired, so every release path now answers with nothing for
+    // every order, which subsumes the credit line guard these tests used to pin.
     describe("releaseRewards", () => {
-        it("releases nothing for a credit line order", async () => {
-            givenOrder()
+        it.each([PaymentMethod.CREDIT_LINE, PaymentMethod.CREDIT, null])(
+            "releases nothing and touches no table for a %s order",
+            async (paid_method) => {
+                givenOrder({ paid_method })
 
-            await expect(service.releaseRewards({ order_id: "order_1" })).resolves.toEqual([])
-            expect(prisma.reward_pools.findFirst).not.toHaveBeenCalled()
-        })
-
-        it("refuses before the buyback and status checks, so no ordering change can slip it through", async () => {
-            // Same order, but arranged so every other early return is inapplicable.
-            givenOrder({ current_status: OrderStatus.PARTIAL_REFUNDED })
-
-            await expect(service.releaseRewards({ order_id: "order_1" })).resolves.toEqual([])
-            expect(prisma.reward_pools.findFirst).not.toHaveBeenCalled()
-        })
-
-        it("still lets a credit order through to the reward pool lookup", async () => {
-            givenOrder({ paid_method: PaymentMethod.CREDIT })
-
-            await service.releaseRewards({ order_id: "order_1" })
-
-            expect(prisma.reward_pools.findFirst).toHaveBeenCalled()
-        })
-
-        it("still lets an order with no recorded payment method through", async () => {
-            // Legacy rows carry a NULL paid_method. A guard written as a negated
-            // comparison would have to be careful here; this one is an equality
-            // check, and this test is what keeps it that way.
-            givenOrder({ paid_method: null })
-
-            await service.releaseRewards({ order_id: "order_1" })
-
-            expect(prisma.reward_pools.findFirst).toHaveBeenCalled()
-        })
+                await expect(service.releaseRewards({ order_id: "order_1" })).resolves.toEqual([])
+                expect(prisma.orders.findUnique).not.toHaveBeenCalled()
+                expect(prisma.reward_pools.findFirst).not.toHaveBeenCalled()
+            },
+        )
     })
 
     describe("releaseRewardsRequest", () => {
-        it("answers a widget with a reason rather than an empty list", async () => {
-            givenOrder()
+        it("answers a widget with an empty list instead of an error", async () => {
+            givenOrder({ paid_method: PaymentMethod.CREDIT })
 
-            await expect(service.releaseRewardsRequest({ order_id: "order_1" })).rejects.toThrow(BadRequestException)
+            await expect(service.releaseRewardsRequest({ order_id: "order_1" })).resolves.toEqual([])
             expect(prisma.reward_pools.findFirst).not.toHaveBeenCalled()
         })
 
-        it("refuses before the status check, so a pending credit line order gets the credit line reason", async () => {
-            givenOrder({ current_status: OrderStatus.PENDING })
+        it("still reports an unknown order", async () => {
+            prisma.orders.findUnique.mockResolvedValue(null)
 
-            await expect(service.releaseRewardsRequest({ order_id: "order_1" })).rejects.toThrow("credit line")
+            await expect(service.releaseRewardsRequest({ order_id: "missing" })).rejects.toThrow(NotFoundException)
         })
     })
 
     describe("releaseRewardsByDeveloper", () => {
-        it("refuses too, since it is the same request one layer up", async () => {
+        it("releases nothing, since it is the same request one layer up", async () => {
             givenOrder()
 
-            await expect(service.releaseRewardsByDeveloper({ order_id: "order_1" })).rejects.toThrow("credit line")
+            await expect(service.releaseRewardsByDeveloper({ order_id: "order_1" })).resolves.toEqual([])
             expect(prisma.reward_pools.findFirst).not.toHaveBeenCalled()
         })
     })
